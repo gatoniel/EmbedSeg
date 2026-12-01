@@ -5,10 +5,12 @@ import pandas as pd
 import pycocotools.mask as rletools
 import tifffile
 from numba import jit
-from scipy.ndimage import zoom
+from scipy.ndimage import binary_dilation, zoom
 from scipy.ndimage.measurements import find_objects
 from scipy.ndimage.morphology import binary_fill_holes
 from tqdm import tqdm
+
+from EmbedSeg.utils.centers import write_centers
 
 
 def _fill_label_holes(lbl_img, **kwargs):
@@ -196,6 +198,95 @@ def generate_center_image(instance, center, ids, one_hot):
     return center_image
 
 
+def _object_coords(instance, bbox, id):
+    """`np.where(instance == id)`, searching only inside the object's bounding box
+
+    `bbox` is the object's entry of `scipy.ndimage.find_objects(instance)`. The
+    coordinates are those of `instance` and come in the same order as from
+    `np.where` on the whole array.
+    """
+    return tuple(c + s.start for c, s in zip(np.where(instance[bbox] == id), bbox))
+
+
+def _center_3d(z, y, x, center, anisotropy_factor, speed_up):
+    """Center (zm, ym, xm) of one object, given the coordinates of its voxels"""
+    if center == "centroid":
+        zm, ym, xm = np.mean(z), np.mean(y), np.mean(x)
+    elif center == "approximate-medoid":
+        zm_temp, ym_temp, xm_temp = np.median(z), np.median(y), np.median(x)
+        imin = np.argmin(
+            (x - xm_temp) ** 2
+            + (y - ym_temp) ** 2
+            + (anisotropy_factor * (z - zm_temp)) ** 2
+        )
+        zm, ym, xm = z[imin], y[imin], x[imin]
+    elif center == "medoid":
+        dist_matrix = pairwise_python(
+            np.vstack((speed_up * x, speed_up * y, anisotropy_factor * z)).transpose()
+        )
+        imin = np.argmin(np.sum(dist_matrix, axis=0))
+        zm, ym, xm = z[imin], y[imin], x[imin]
+    return zm, ym, xm
+
+
+def unknown_extent_ids(instance):
+    """Ids of the objects whose full extent, and hence center, is unknown
+
+    These are the objects touching the border of the image and those touching
+    (sharing a face with) an unannotated pixel, labelled -1.
+
+    Parameters
+    ----------
+    instance: numpy array
+        label mask of a whole image; 0 is background, -1 unannotated
+
+    Returns
+    -------
+    list of int
+    """
+    ignore = instance < 0
+    has_ignore = ignore.any()
+    unknown = []
+    for id, bbox in enumerate(find_objects(instance), 1):
+        if bbox is None:
+            continue
+        if any(s.start == 0 or s.stop == n for s, n in zip(bbox, instance.shape)):
+            unknown.append(id)
+        elif has_ignore:
+            grown = tuple(slice(s.start - 1, s.stop + 1) for s in bbox)
+            if (binary_dilation(instance[grown] == id) & ignore[grown]).any():
+                unknown.append(id)
+    return unknown
+
+
+def object_centers_3d(instance, center, anisotropy_factor, speed_up):
+    """{id: (z, y, x)}, the center voxel of every object of a whole image
+
+    Same definition as in `generate_center_image_3d`. An object which vanishes
+    when down-sampling by `speed_up` is computed at full resolution.
+    """
+    step = int(speed_up)
+    downsampled = instance[:, ::step, ::step]
+    bboxes = find_objects(instance)
+    bboxes_ds = find_objects(downsampled)
+    centers = {}
+    for id, bbox in enumerate(bboxes, 1):
+        if bbox is None:
+            continue
+        if id <= len(bboxes_ds) and bboxes_ds[id - 1] is not None:
+            mask, box, factor = downsampled, bboxes_ds[id - 1], speed_up
+        else:
+            mask, box, factor = instance, bbox, 1
+        z, y, x = _object_coords(mask, box, id)
+        zm, ym, xm = _center_3d(z, y, x, center, anisotropy_factor, factor)
+        centers[id] = (
+            int(np.round(zm)),
+            int(np.round(factor * ym)),
+            int(np.round(factor * xm)),
+        )
+    return centers
+
+
 def generate_center_image_3d(
     instance, center, ids, one_hot, anisotropy_factor, speed_up
 ):
@@ -227,32 +318,18 @@ def generate_center_image_3d(
     instance_downsampled = instance[
         :, :: int(speed_up), :: int(speed_up)
     ]  # down sample in x and y
-    for j, id in enumerate(ids):
-        z, y, x = np.where(instance_downsampled == id)
-        if len(y) != 0 and len(x) != 0:
-            if center == "centroid":
-                zm, ym, xm = np.mean(z), np.mean(y), np.mean(x)
-            elif center == "approximate-medoid":
-                zm_temp, ym_temp, xm_temp = np.median(z), np.median(y), np.median(x)
-                imin = np.argmin(
-                    (x - xm_temp) ** 2
-                    + (y - ym_temp) ** 2
-                    + (anisotropy_factor * (z - zm_temp)) ** 2
-                )
-                zm, ym, xm = z[imin], y[imin], x[imin]
-            elif center == "medoid":
-                dist_matrix = pairwise_python(
-                    np.vstack(
-                        (speed_up * x, speed_up * y, anisotropy_factor * z)
-                    ).transpose()
-                )
-                imin = np.argmin(np.sum(dist_matrix, axis=0))
-                zm, ym, xm = z[imin], y[imin], x[imin]
-            center_image[
-                int(np.round(zm)),
-                int(np.round(speed_up * ym)),
-                int(np.round(speed_up * xm)),
-            ] = True
+    # one pass over the crop; ids which are not in it cost (almost) nothing
+    bboxes = find_objects(instance_downsampled)
+    for id in ids:
+        if not 0 < id <= len(bboxes) or bboxes[id - 1] is None:
+            continue
+        z, y, x = _object_coords(instance_downsampled, bboxes[id - 1], id)
+        zm, ym, xm = _center_3d(z, y, x, center, anisotropy_factor, speed_up)
+        center_image[
+            int(np.round(zm)),
+            int(np.round(speed_up * ym)),
+            int(np.round(speed_up * xm)),
+        ] = True
     return center_image
 
 
@@ -527,8 +604,17 @@ def process_3d(
     fraction_max_ids=1.0,
     background_id=0,
     uniform_ds_factor=1,
+    min_visible_fraction=0.0,
 ):
     """Entry function which generates 3D crops from 3D images
+
+    Writes `images`, `masks` and `centers-<center>` (see `EmbedSeg.utils.centers`),
+    one crop per object. Every object's center is that of the whole object, so for
+    an object cut off by the crop border it may lie outside the crop.
+
+    Objects whose full extent is unknown (touching the image border or an
+    unannotated -1 pixel) are set to -1, i.e. ignored in the training loss.
+    Pixels labelled -1 in `inst` stay -1.
 
     Parameters
     ----------
@@ -577,14 +663,21 @@ def process_3d(
         In case, the image and corresponding GT instance should be down-sampled
         This serves the purpose of increasing the receptive field
         without increasing the GPU memory requirement
+    min_visible_fraction: float, between 0 and 1.0, optional
+        An object of which a smaller fraction of voxels lies inside a crop is
+        set to -1 in that crop. The default 0 keeps all of them.
 
     Returns
     -------
     """
 
+    if not 0 <= min_visible_fraction <= 1:
+        raise ValueError(
+            "min_visible_fraction must be in [0, 1], got {}".format(min_visible_fraction)
+        )
     image_path = os.path.join(crops_dir, data_subset, "images/")
     instance_path = os.path.join(crops_dir, data_subset, "masks/")
-    center_image_path = os.path.join(crops_dir, data_subset, "center-" + center + "/")
+    centers_path = os.path.join(crops_dir, data_subset, "centers-" + center + "/")
 
     if not os.path.exists(image_path):
         os.makedirs(os.path.dirname(image_path))
@@ -592,9 +685,9 @@ def process_3d(
     if not os.path.exists(instance_path):
         os.makedirs(os.path.dirname(instance_path))
         print("Created new directory : {}".format(instance_path))
-    if not os.path.exists(center_image_path):
-        os.makedirs(os.path.dirname(center_image_path))
-        print("Created new directory : {}".format(center_image_path))
+    if not os.path.exists(centers_path):
+        os.makedirs(os.path.dirname(centers_path))
+        print("Created new directory : {}".format(centers_path))
 
     instance = tifffile.imread(inst).astype(np.int32)
     image = tifffile.imread(im).astype(float)
@@ -615,6 +708,16 @@ def process_3d(
             else:
                 image /= normalization_factor
     instance = fill_label_holes(instance)
+    # ensure that background is mapped to 0
+    instance[instance == background_id] = 0
+    # decided on the full-resolution image, before any down-sampling and padding
+    unknown = unknown_extent_ids(instance)
+    n_objects = len(np.unique(instance[instance > 0]))
+    instance[np.isin(instance, unknown)] = -1
+    print(
+        "{}: {} of {} objects ignored (touching the image border or an "
+        "unannotated region)".format(os.path.basename(im), len(unknown), n_objects)
+    )
 
     # sometimes it helps to downsample the image and instance,
     # in order to increase the receptive field
@@ -635,19 +738,19 @@ def process_3d(
     )
 
     image = np.pad(image_ds, pad_width)
-    instance = np.pad(instance_ds, pad_width, "constant", constant_values=background_id)
+    instance = np.pad(instance_ds, pad_width, "constant", constant_values=0)
 
     d, h, w = image.shape
     instance_np = np.array(instance, copy=False)
-    object_mask = instance_np > background_id
-    # ensure that background is mapped to 0
-    instance_np[instance_np == background_id] = 0
-    ids = np.unique(instance_np[object_mask])
-    ids = ids[ids != 0]
+    ids = np.unique(instance_np[instance_np > 0])
     ids_subset = np.random.choice(ids, int(fraction_max_ids * len(ids)), replace=False)
+    # bounding box, size and center of every object, once for the whole image
+    bboxes = find_objects(instance_np)
+    sizes = np.bincount(instance_np[instance_np > 0])
+    centers = object_centers_3d(instance_np, center, anisotropy_factor, speed_up)
     # loop over instances
     for j, id in enumerate(ids_subset):
-        z, y, x = np.where(instance_np == id)
+        z, y, x = _object_coords(instance_np, bboxes[id - 1], id)
         zm, ym, xm = np.mean(z), np.mean(y), np.mean(x)
         kk = int(np.clip(zm - crop_size_z / 2, 0, d - crop_size_z))
         jj = int(np.clip(ym - crop_size_y / 2, 0, h - crop_size_y))
@@ -662,40 +765,25 @@ def process_3d(
             instance_crop = instance_np[
                 kk : kk + crop_size_z, jj : jj + crop_size_y, ii : ii + crop_size_x
             ]
-            center_image_crop = generate_center_image_3d(
-                instance_crop,
-                center,
-                ids,
-                one_hot=one_hot,
-                anisotropy_factor=anisotropy_factor,
-                speed_up=speed_up,
-            )
-            tifffile.imwrite(
-                image_path + os.path.basename(im)[:-4] + "_{:03d}.tif".format(j),
-                im_crop,
-            )
+            visible = np.bincount(instance_crop[instance_crop > 0])
+            present = np.flatnonzero(visible)
+            too_small = present[visible[present] < min_visible_fraction * sizes[present]]
+            if len(too_small):
+                instance_crop = instance_crop.copy()
+                instance_crop[np.isin(instance_crop, too_small)] = -1
+                present = np.setdiff1d(present, too_small)
+            centers_crop = {
+                i: np.subtract(centers[i], (kk, jj, ii)) for i in present.tolist()
+            }
+            name = os.path.basename(im)[:-4] + "_{:03d}".format(j)
+            tifffile.imwrite(image_path + name + ".tif", im_crop)
             if rle_encode:
-                encode(
-                    instance_path + os.path.basename(im)[:-4] + "_{:03d}.csv".format(j),
-                    instance_crop.astype(np.int32),
-                )
-                encode(
-                    center_image_path
-                    + os.path.basename(im)[:-4]
-                    + "_{:03d}.csv".format(j),
-                    center_image_crop,
-                )
+                encode(instance_path + name + ".csv", instance_crop.astype(np.int32))
             else:
                 tifffile.imwrite(
-                    instance_path + os.path.basename(im)[:-4] + "_{:03d}.tif".format(j),
-                    instance_crop.astype(np.int32),
+                    instance_path + name + ".tif", instance_crop.astype(np.int32)
                 )
-                tifffile.imwrite(
-                    center_image_path
-                    + os.path.basename(im)[:-4]
-                    + "_{:03d}.tif".format(j),
-                    center_image_crop,
-                )
+            write_centers(centers_path + name + ".csv", centers_crop)
 
 
 def process_one_hot(

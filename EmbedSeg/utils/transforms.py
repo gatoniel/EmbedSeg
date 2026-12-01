@@ -81,6 +81,25 @@ class RandomRotationsAndFlips(T.RandomRotation):
         return sample
 
 
+def transform_points(points, shape, axes, k, flip_axis=None):
+    """Apply `np.rot90(array, k, axes)`, then `np.flip(array, flip_axis)`, to
+    voxel coordinates `points` (N, ndim) of an array of size `shape`.
+
+    Points may lie outside of the array.
+    """
+    points = np.array(points, copy=True)
+    shape = list(shape)
+    a, b = axes
+    for _ in range(k % 4):
+        old_a = points[:, a].copy()
+        points[:, a] = shape[b] - 1 - points[:, b]
+        points[:, b] = old_a
+        shape[a], shape[b] = shape[b], shape[a]
+    if flip_axis is not None:
+        points[:, flip_axis] = shape[flip_axis] - 1 - points[:, flip_axis]
+    return points
+
+
 class RandomRotationsAndFlips_3d(T.RandomRotation):
     """
     A class used to represent Random Rotations and Flips for Augmenting
@@ -141,7 +160,19 @@ class RandomRotationsAndFlips_3d(T.RandomRotation):
         dir_rot = np.random.choice(3)
         dir_flip = np.random.choice(3)
 
-        for idx, k in enumerate(self.keys):
+        # center coordinates replace the center image (see EmbedSeg.utils.centers)
+        keys = [k for k in self.keys if not (k == "center_image" and "centers" in sample)]
+        if "centers" in sample:
+            shape = sample[keys[0]].shape[1:]  # ZYX, before transforming
+            # the same operations as on the images below, as spatial axes
+            rotations, axes = ((2 * times, (0, 1)), (times, (1, 2)), (2 * times, (2, 0)))[
+                dir_rot
+            ]
+            sample["centers"] = transform_points(
+                sample["centers"], shape, axes, rotations, dir_flip if flip else None
+            )
+
+        for idx, k in enumerate(keys):
             assert k in sample
             if dir_rot == 0:  # rotate about ZY
                 temp = np.ascontiguousarray(np.rot90(sample[k], 2 * times, (1, 2)))

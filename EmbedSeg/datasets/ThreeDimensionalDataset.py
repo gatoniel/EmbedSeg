@@ -10,6 +10,7 @@ from scipy.ndimage import zoom
 from skimage.segmentation import relabel_sequential
 from torch.utils.data import Dataset
 
+from EmbedSeg.utils.centers import read_centers
 from EmbedSeg.utils.generate_crops import (
     normalize_min_max_percentile,
     normalize_mean_std,
@@ -148,6 +149,34 @@ class ThreeDimensionalDataset(Dataset):
         print("*************************")
         self.center_image_list = center_image_list
 
+        # center coordinates, `centers-<center>/*.csv` (see EmbedSeg.utils.centers)
+        centers_list = sorted(
+            glob.glob(
+                os.path.join(
+                    data_dir,
+                    "{}/".format(type),
+                    center.replace("center-", "centers-", 1),
+                    "*.csv",
+                )
+            )
+        )
+        if centers_list:
+            if center_image_list:
+                raise ValueError(
+                    "found both center images and center coordinates for `{}`; "
+                    "remove the outdated crops".format(type)
+                )
+            stems = lambda paths: [os.path.splitext(os.path.basename(p))[0] for p in paths]
+            if not stems(image_list) == stems(instance_list) == stems(centers_list):
+                raise ValueError(
+                    "images, masks and center coordinates of `{}` do not match".format(type)
+                )
+            if one_hot or (type == "test" and (sliced_mode or uniform_ds_factor != 1)):
+                raise NotImplementedError(
+                    "center coordinates do not support one_hot, nor rescaled test images"
+                )
+        self.centers_list = centers_list
+
         self.bg_id = bg_id
         self.size = size
         self.real_size = len(self.image_list)
@@ -203,6 +232,8 @@ class ThreeDimensionalDataset(Dataset):
             else:
                 instance = tifffile.imread(self.instance_list[index])  # ZYX
 
+            if self.centers_list:
+                sample["centers"] = self.load_centers(index, instance)
             instance, label = self.decode_instance(instance, self.one_hot, self.bg_id)
             if self.type == "test" and self.sliced_mode:
                 instance = zoom(instance, (self.anisotropy_factor, 1, 1), order=0)
@@ -232,6 +263,17 @@ class ThreeDimensionalDataset(Dataset):
             return self.transform(sample)
         else:
             return sample
+
+    def load_centers(self, index, instance):
+        """(N, 3) array of (z, y, x), row i belonging to id i+1 after
+        `decode_instance`, which numbers the ids of `instance` in sorted order"""
+        table = read_centers(self.centers_list[index])
+        ids = np.unique(instance[instance > (self.bg_id or 0)]).tolist()
+        if ids != sorted(table):
+            raise ValueError(
+                "{}: ids do not match those of the mask".format(self.centers_list[index])
+            )
+        return np.array([table[i] for i in ids], dtype=np.float32).reshape(-1, 3)
 
     @classmethod
     def decode_instance(cls, pic, one_hot, bg_id=None):

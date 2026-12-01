@@ -8,6 +8,7 @@ from tqdm import tqdm
 from EmbedSeg.criterions import get_loss
 from EmbedSeg.datasets import get_dataset
 from EmbedSeg.models import get_model
+from EmbedSeg.utils.centers import pad_centers_collate
 from EmbedSeg.utils.utils import (
     AverageMeter,
     Cluster,
@@ -20,6 +21,21 @@ from EmbedSeg.utils.utils import (
 import numpy as np
 
 torch.backends.cudnn.benchmark = True
+
+
+def _center_images(sample, device):
+    """Center images of a batch, None if it has center coordinates instead."""
+    if "centers" in sample:
+        return None
+    return sample["center_image"].squeeze(1).to(device)
+
+
+def _extra_loss_kwargs(sample, device):
+    """Extra loss inputs: center coordinates of 3D crops, or those of a tracking
+    batch (empty for plain segmentation with center images)."""
+    if "centers" in sample:
+        return dict(centers=sample["centers"].to(device))
+    return _tracking_kwargs(sample, device)
 
 
 def _tracking_kwargs(sample, device):
@@ -82,7 +98,7 @@ def train(virtual_batch_multiplier, one_hot, n_sigma, args, device):
             class_labels,
             center_images,
             **args,
-            **_tracking_kwargs(sample, device),
+            **_extra_loss_kwargs(sample, device),
         )
         loss = loss / virtual_batch_multiplier  # Normalize our loss (if averaged)
         loss = loss.mean()
@@ -166,7 +182,7 @@ def train_vanilla(
             class_labels,
             center_images,
             **args,
-            **_tracking_kwargs(sample, device),
+            **_extra_loss_kwargs(sample, device),
         )
         loss = loss.mean()
         optimizer.zero_grad()
@@ -298,7 +314,7 @@ def train_3d(virtual_batch_multiplier, one_hot, n_sigma, args, device):
         im = im.to(device)
         instances = sample["instance"].squeeze(1).to(device)
         class_labels = sample["label"].squeeze(1).to(device)
-        center_images = sample["center_image"].squeeze(1).to(device)
+        center_images = _center_images(sample, device)
         output = model(im)  # Forward pass
 
         loss = criterion(
@@ -307,7 +323,7 @@ def train_3d(virtual_batch_multiplier, one_hot, n_sigma, args, device):
             class_labels,
             center_images,
             **args,
-            **_tracking_kwargs(sample, device),
+            **_extra_loss_kwargs(sample, device),
         )
         loss = loss / virtual_batch_multiplier  # Normalize our loss (if averaged)
         loss = loss.mean()
@@ -399,7 +415,7 @@ def train_vanilla_3d(
         im = sample["image"].to(device)  # BCZYX
         instances = sample["instance"].squeeze(1).to(device)  # BZYX
         class_labels = sample["label"].squeeze(1).to(device)  # BZYX
-        center_images = sample["center_image"].squeeze(1).to(device)  # BZYX
+        center_images = _center_images(sample, device)
 
         output = model(im)  # B 7 Z Y X
         loss = criterion(
@@ -408,7 +424,7 @@ def train_vanilla_3d(
             class_labels,
             center_images,
             **args,
-            **_tracking_kwargs(sample, device),
+            **_extra_loss_kwargs(sample, device),
         )
         loss = loss.mean()
         optimizer.zero_grad()
@@ -485,7 +501,7 @@ def val(virtual_batch_multiplier, one_hot, n_sigma, args, device):
                 class_labels,
                 center_images,
                 **args,
-                **_tracking_kwargs(sample, device),
+                **_extra_loss_kwargs(sample, device),
                 iou=True,
                 iou_meter=iou_meter
             )
@@ -564,7 +580,7 @@ def val_vanilla(
                 class_labels,
                 center_images,
                 **args,
-                **_tracking_kwargs(sample, device),
+                **_extra_loss_kwargs(sample, device),
                 iou=True,
                 iou_meter=iou_meter
             )
@@ -692,7 +708,7 @@ def val_3d(virtual_batch_multiplier, one_hot, n_sigma, args, device):
             im = sample["image"].to(device)
             instances = sample["instance"].squeeze(1).to(device)
             class_labels = sample["label"].squeeze(1).to(device)
-            center_images = sample["center_image"].squeeze(1).to(device)
+            center_images = _center_images(sample, device)
             output = model(im)
             loss = criterion(
                 output,
@@ -700,7 +716,7 @@ def val_3d(virtual_batch_multiplier, one_hot, n_sigma, args, device):
                 class_labels,
                 center_images,
                 **args,
-                **_tracking_kwargs(sample, device),
+                **_extra_loss_kwargs(sample, device),
                 iou=True,
                 iou_meter=iou_meter
             )
@@ -787,7 +803,7 @@ def val_vanilla_3d(
             im = sample["image"].to(device)  # BCZYX
             instances = sample["instance"].squeeze(1).to(device)  # BZYX
             class_labels = sample["label"].squeeze(1).to(device)  # BZYX
-            center_images = sample["center_image"].squeeze(1).to(device)  # BZYX
+            center_images = _center_images(sample, device)
             output = model(im)
             loss = criterion(
                 output,
@@ -795,7 +811,7 @@ def val_vanilla_3d(
                 class_labels,
                 center_images,
                 **args,
-                **_tracking_kwargs(sample, device),
+                **_extra_loss_kwargs(sample, device),
                 iou=True,
                 iou_meter=iou_meter
             )
@@ -947,6 +963,7 @@ def begin_training(
         batch_size=train_dataset_dict["batch_size"],
         shuffle=True,
         drop_last=True,
+        collate_fn=pad_centers_collate,
         num_workers=train_dataset_dict["workers"],
         pin_memory=True if configs["device"][:4] == "cuda" else False,
     )
@@ -958,6 +975,7 @@ def begin_training(
         batch_size=val_dataset_dict["batch_size"],
         shuffle=True,
         drop_last=False,
+        collate_fn=pad_centers_collate,
         num_workers=val_dataset_dict["workers"],
         pin_memory=True if configs["device"][:4] == "cuda" else False,
     )

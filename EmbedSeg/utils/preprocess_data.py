@@ -161,7 +161,11 @@ def split_train_crops(
 
     image_dir = os.path.join(crops_dir, project_name, train_name, "images")
     instance_dir = os.path.join(crops_dir, project_name, train_name, "masks")
-    center_dir = os.path.join(crops_dir, project_name, train_name, "center-" + center)
+    # 3D crops have center coordinates (`centers-*`), the others center images
+    center_folder = "centers-" + center
+    if not os.path.isdir(os.path.join(crops_dir, project_name, train_name, center_folder)):
+        center_folder = "center-" + center
+    center_dir = os.path.join(crops_dir, project_name, train_name, center_folder)
 
     image_names = sorted(glob(os.path.join(image_dir, "*.tif")))
     instance_names = sorted(
@@ -185,7 +189,7 @@ def split_train_crops(
     image_path_val = os.path.join(crops_dir, project_name, "val", "images/")
     instance_path_val = os.path.join(crops_dir, project_name, "val", "masks/")
     center_path_val = os.path.join(
-        crops_dir, project_name, "val", "center-" + center + "/"
+        crops_dir, project_name, "val", center_folder + "/"
     )
 
     val_images_exist = False
@@ -222,7 +226,7 @@ def split_train_crops(
             )
             shutil.move(
                 center_names[val_index],
-                os.path.join(crops_dir, project_name, "val", "center-" + center),
+                os.path.join(crops_dir, project_name, "val", center_folder),
             )
 
         print(
@@ -460,7 +464,8 @@ def calculate_foreground_weight(
             len_bg = len(z)
             z, y, x = np.where(ma > background_id)
             len_fg = len(z)
-            statistics.append(len_bg / len_fg)
+            if len_fg:  # all objects of a crop may be ignored (-1)
+                statistics.append(len_bg / len_fg)
     print(
         "Foreground weight of the `{}` dataset set equal to {:.3f}".format(
             project_name, np.mean(statistics)

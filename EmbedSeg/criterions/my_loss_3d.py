@@ -48,10 +48,42 @@ class SpatialEmbLoss_3d(nn.Module):
         xyzm = torch.cat((xm, ym, zm), 0)
 
         self.register_buffer("xyzm", xyzm)
+        # embedding-space distance between neighbouring voxels, (x, y, z)
+        self.register_buffer(
+            "voxel_step",
+            torch.tensor(
+                [
+                    pixel_x / max(grid_x - 1, 1),
+                    pixel_y / max(grid_y - 1, 1),
+                    pixel_z / max(grid_z - 1, 1),
+                ],
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
         self.one_hot = one_hot
 
+    def _instance_center(self, xyzm_s, in_mask, id, center_image, centers):
+        """Center of instance `id` in embedding coordinates, 3 x 1 x 1 x 1"""
+        if centers is not None:
+            row = int(id) - 1
+            if row >= len(centers) or not torch.isfinite(centers[row]).all():
+                raise ValueError("no center given for instance id {}".format(row + 1))
+            # (z, y, x) voxels -> (x, y, z) embedding coordinates
+            return (centers[row].flip(0) * self.voxel_step).view(3, 1, 1, 1)
+        center_mask = in_mask & center_image
+        if center_mask.sum().eq(1):
+            return xyzm_s[center_mask.expand_as(xyzm_s)].view(3, 1, 1, 1)
+        xyz_in = xyzm_s[in_mask.expand_as(xyzm_s)].view(3, -1)
+        return xyz_in.mean(1).view(3, 1, 1, 1)
+
     def forward(self, prediction, *args, **kwargs):
-        """Dispatch between the memory-efficient and the reference loss.
+        """Object centers are given either as `center_images` (B Z Y X, bool) or,
+        taking precedence, as `centers` (B N 3): voxel coordinates (z, y, x) of
+        the center of instance id i+1 in row i, which may lie outside of the
+        patch (see EmbedSeg.utils.centers).
+
+        Dispatch between the memory-efficient and the reference loss.
 
         With ``memory_efficient`` (default) and gradients enabled, every
         instance's loss term is back-propagated as soon as it is computed, so
@@ -74,6 +106,7 @@ class SpatialEmbLoss_3d(nn.Module):
         w_seed=1,
         iou=False,
         iou_meter=None,
+        centers=None,
     ):
         """Same loss as ``_forward_dense`` with O(1) graph memory in #instances.
 
@@ -112,7 +145,7 @@ class SpatialEmbLoss_3d(nn.Module):
 
             instance = instances[b].unsqueeze(0)  # 1 x d x h x w
             label = labels[b].unsqueeze(0)
-            center_image = center_images[b].unsqueeze(0)
+            center_image = None if centers is not None else center_images[b].unsqueeze(0)
             instance_ids = instance.unique()
             instance_ids = instance_ids[instance_ids > 0]
             obj_count = len(instance_ids)
@@ -136,13 +169,11 @@ class SpatialEmbLoss_3d(nn.Module):
 
                 for id in instance_ids:
                     in_mask = instance.eq(id)
-                    center_mask = in_mask & center_image
                     with torch.no_grad():
-                        if center_mask.sum().eq(1):
-                            center = xyzm_s[center_mask.expand_as(xyzm_s)].view(3, 1, 1, 1)
-                        else:
-                            xyz_in = xyzm_s[in_mask.expand_as(xyzm_s)].view(3, -1)
-                            center = xyz_in.mean(1).view(3, 1, 1, 1)
+                        center = self._instance_center(
+                            xyzm_s, in_mask, id, center_image,
+                            None if centers is None else centers[b],
+                        )
 
                     sigma_in = sigma[in_mask.expand_as(sigma)].view(self.n_sigma, -1)
                     s = sigma_in.mean(1).view(self.n_sigma, 1, 1, 1)
@@ -199,6 +230,7 @@ class SpatialEmbLoss_3d(nn.Module):
         w_seed=1,
         iou=False,
         iou_meter=None,
+        centers=None,
     ):
         # instances B 1 Z Y X
         batch_size, depth, height, width = (
@@ -226,7 +258,7 @@ class SpatialEmbLoss_3d(nn.Module):
 
             instance = instances[b].unsqueeze(0)  # 1 x d x h x w
             label = labels[b].unsqueeze(0)  # 1 x d x h x w
-            center_image = center_images[b].unsqueeze(0)  # 1 x d x h x w
+            center_image = None if centers is not None else center_images[b].unsqueeze(0)  # 1 x d x h x w
             instance_ids = instance.unique()
             instance_ids = instance_ids[instance_ids > 0]
 
@@ -242,13 +274,10 @@ class SpatialEmbLoss_3d(nn.Module):
 
             for id in instance_ids:
                 in_mask = instance.eq(id)  # 1 x d x h x w
-                # center_mask = in_mask & center_image.byte()
-                center_mask = in_mask & center_image
-                if center_mask.sum().eq(1):
-                    center = xyzm_s[center_mask.expand_as(xyzm_s)].view(3, 1, 1, 1)
-                else:
-                    xyz_in = xyzm_s[in_mask.expand_as(xyzm_s)].view(3, -1)
-                    center = xyz_in.mean(1).view(3, 1, 1, 1)  # 3 x 1 x 1 x 1
+                center = self._instance_center(
+                    xyzm_s, in_mask, id, center_image,
+                    None if centers is None else centers[b],
+                )  # 3 x 1 x 1 x 1
 
                 # calculate sigma
                 sigma_in = sigma[in_mask.expand_as(sigma)].view(

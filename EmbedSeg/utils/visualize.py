@@ -12,6 +12,7 @@ from scipy.ndimage import zoom
 from skimage.segmentation import relabel_sequential
 
 from EmbedSeg.train import invert_one_hot
+from EmbedSeg.utils.centers import center_image_from_table, read_centers
 from EmbedSeg.utils.glasbey import Glasbey
 
 
@@ -277,6 +278,10 @@ def visualize_crop_3d(
             + "/*.tif"
         )
     )
+    # center coordinates, if the crops have them instead of center images
+    centers_filenames = sorted(
+        glob(os.path.join(data_dir, project_name, train_val_dir, "centers-" + center, "*.csv"))
+    )
     if index is None:
         index = np.random.randint(0, len(im_filenames), 1)[0]
     fig = plt.figure(constrained_layout=False, figsize=(12, 10))
@@ -284,8 +289,15 @@ def visualize_crop_3d(
     # cols represent the image, center and label
     spec = gridspec.GridSpec(ncols=3, nrows=3, figure=fig)
     im = tifffile.imread(im_filenames[index])
-    label, _, _ = relabel_sequential(tifffile.imread(ma_filenames[index]))
-    center_im = tifffile.imread(center_filenames[index])
+    mask = tifffile.imread(ma_filenames[index])
+    label, _, _ = relabel_sequential(np.where(mask < 0, 0, mask))  # -1: ignored
+    if centers_filenames:
+        # only the centers lying inside the crop can be shown
+        center_im = center_image_from_table(
+            read_centers(centers_filenames[index]), mask.shape
+        ).astype(np.uint8)
+    else:
+        center_im = tifffile.imread(center_filenames[index])
 
     im = zoom(im, (anisotropy, 1, 1), order=0)
     # print(np.unique(label))
