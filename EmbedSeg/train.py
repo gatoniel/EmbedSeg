@@ -1017,7 +1017,10 @@ def begin_training(
     )
 
     def lambda_(epoch):
-        return pow((1 - ((epoch) / 200)), 0.9)
+        # Poly decay reaches 0 at epoch 200. Past that, (1 - epoch/200) is negative and
+        # a negative float ** 0.9 is a *complex* number in Python 3 -> complex lr.
+        # Clamp to a small floor so training beyond 200 epochs keeps a tiny positive lr.
+        return max(1 - epoch / 200, 0.0) ** 0.9 * 0.99 + 0.01
 
     # scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda_, )
 
